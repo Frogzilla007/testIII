@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';script-src 'unsafe-inline';style-src 'unsafe-inline';img-src data:">
+<title>Firearm records</title>
+<meta name="claude:search" content="Firearm records: a passphrase-protected, encrypted inventory with pictures, search and backup files. A plain, list-style record keeper.">
+<style>
+:root{--bg:#e6e9e6;--card:#fff;--ink:#1c2326;--mute:#566166;--steel:#2f4a5a;--brass:#a8842c;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#161c1f;--card:#222a2e;--ink:#e8ecea;--mute:#9daaae;--steel:#4f7890}}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+body{margin:0 auto;max-width:860px;padding:20px;background:var(--bg);color:var(--ink);font:16px/1.5 "Segoe UI",system-ui,sans-serif}
+h1{border-bottom:4px solid var(--brass);padding-bottom:6px;font-stretch:condensed}
+input,textarea{box-sizing:border-box;width:100%;padding:9px;margin:2px 0 10px;font:inherit;color:inherit;background:var(--card);border:1px solid var(--mute);border-radius:3px}
+button{font:inherit;padding:8px 14px;margin:0 6px 8px 0;border:0;border-radius:3px;background:var(--steel);color:#fff;cursor:pointer}
+article,form{background:var(--card);padding:16px;margin:12px 0;border-left:4px solid var(--steel)}
+.serial{font-size:1.25em;letter-spacing:.08em;font-variant-numeric:tabular-nums}
+img{height:110px;max-width:100%;object-fit:cover;margin:4px 6px 4px 0;cursor:pointer}
+img.big{height:auto;object-fit:contain}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 16px}dt{color:var(--mute)}dd{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+#msg{color:var(--brass);font-weight:600;min-height:1.5em}
+</style></head><body>
+<h1>Firearm records</h1>
+<p id="msg" role="status"></p>
+
+<button type="button" id="recover">Recover from backup file</button>
+<input type="file" id="restore" hidden>
+<form id="rform" hidden>
+<p id="rinfo"></p>
+<label>Passphrase for this backup<input type="password" id="rpw" required></label>
+<button>Recover records</button><button type="button" id="rcancel">Cancel</button>
+</form>
+
+<section id="gate">
+<p id="intro"></p>
+<form id="unlock">
+<label>Passphrase<input type="password" id="pw" required></label>
+<label id="pw2w">Type it again<input type="password" id="pw2"></label>
+<button id="go"></button>
+</form>
+</section>
+
+<section id="app" hidden>
+<button id="add">Add firearm</button><button id="backup">Save backup</button><button id="lock">Lock</button>
+<input id="search" placeholder="Search serial, make, model or caliber">
+<form id="edit" hidden>
+<label>Serial number<input name="serial" required></label>
+<label>Make<input name="make" required></label>
+<label>Model<input name="model" required></label>
+<label>Caliber<input name="caliber" required></label>
+<label>Purchase date<input type="date" name="date"></label>
+<label>Price paid<input name="price" inputmode="decimal"></label>
+<label>Accessories<input name="accessories"></label>
+<label>Notes<textarea name="notes" rows="3"></textarea></label>
+<label>Add pictures<input type="file" id="pics" accept="image/*" multiple></label>
+<p>Click a picture to remove it.</p><div id="thumbs"></div>
+<button>Save record</button><button type="button" id="cancel">Cancel</button>
+</form>
+<div id="list"></div>
+</section>
+
+<script>
+const $=id=>document.getElementById(id), enc=new TextEncoder(), dec=new TextDecoder();
+const ITER=600000;
+let key=null, salt=null, records=[], stored=null, editing=null, photos=[], timer;
+const say=t=>$('msg').textContent=t;
+const b64=u=>{let s='';for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode(...u.subarray(i,i+32768));return btoa(s)};
+const unb64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+
+function db(mode,fn){return new Promise((res,rej)=>{
+ const o=indexedDB.open('firearm-records',1);
+ o.onupgradeneeded=()=>o.result.createObjectStore('v');
+ o.onerror=()=>rej(o.error);
+ o.onsuccess=()=>{const t=o.result.transaction('v',mode), r=fn(t.objectStore('v'));
+  t.oncomplete=()=>{o.result.close();res(r.result)};
+  t.onabort=t.onerror=()=>{o.result.close();rej(t.error)}};
+})}
+
+async function derive(pw,s){
+ const base=await crypto.subtle.importKey('raw',enc.encode(pw),'PBKDF2',false,['deriveKey']);
+ return crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',salt:s,iterations:ITER},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+}
+async function save(next){
+ const iv=crypto.getRandomValues(new Uint8Array(12));
+ const data=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,enc.encode(JSON.stringify(next)));
+ const vault={salt:b64(salt),iv:b64(iv),data:b64(new Uint8Array(data))};
+ await db('readwrite',s=>s.put(vault,'vault'));
+ stored=vault; records=next;
+}
+async function open_(vault,pw){
+ const s=unb64(vault.salt), k=await derive(pw,s);
+ const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(vault.iv)},k,unb64(vault.data));
+ return {k,s,list:JSON.parse(dec.decode(plain))};
+}
+function enter(){
+ $('unlock').reset();$('gate').hidden=true;$('app').hidden=false;say('');render();idle();
+}
+function lock(){
+ closeRecover();key=salt=editing=null;records=[];photos=[];clearTimeout(timer);
+ $('edit').reset();$('edit').hidden=true;$('thumbs').replaceChildren();$('list').replaceChildren();$('search').value='';
+ $('app').hidden=true;$('gate').hidden=false;gate();
+}
+function idle(){clearTimeout(timer);if(key)timer=setTimeout(lock,5*60000)}
+['click','keydown','input'].forEach(e=>addEventListener(e,idle));
+
+function gate(){
+ $('pw2w').hidden=!!stored;
+ $('go').textContent=stored?'Unlock':'Create vault';
+ $('intro').textContent=stored?'Your records are locked.':'Choose a passphrase of at least 12 characters. Several unrelated words work well. It cannot be recovered if you forget it.';
+}
+$('unlock').onsubmit=async e=>{
+ e.preventDefault();const pw=$('pw').value;say('Working…');
+ try{
+  if(stored){const v=await open_(stored,pw);key=v.k;salt=v.s;records=v.list}
+  else{
+   if(pw.length<12)return say('Use at least 12 characters.');
+   if(pw!==$('pw2').value)return say('The passphrases don’t match.');
+   salt=crypto.getRandomValues(new Uint8Array(16));key=await derive(pw,salt);await save([]);
+  }
+  enter();
+ }catch{say(stored?'Wrong passphrase, or the data is damaged.':'Could not create the vault in this browser.')}
+};
+let pending=null;
+function closeRecover(){pending=null;$('rform').reset();$('rform').hidden=true}
+$('recover').onclick=()=>$('restore').click();
+$('rcancel').onclick=closeRecover;
+$('restore').onchange=e=>{
+ pending=e.target.files[0]||null;e.target.value='';if(!pending)return;
+ $('rinfo').textContent=`File: ${pending.name}. `+(stored?'Recovering REPLACES every record now in this browser with the backup’s contents.':'');
+ $('rform').hidden=false;$('rpw').focus();
+};
+$('rform').onsubmit=async e=>{
+ e.preventDefault();if(!pending)return;
+ try{
+  say('Working…');const vault=JSON.parse(await pending.text()), v=await open_(vault,$('rpw').value);
+  if(!Array.isArray(v.list))throw 0;
+  await db('readwrite',s=>s.put(vault,'vault'));
+  stored=vault;key=v.k;salt=v.s;records=v.list;
+  editing=null;photos=[];$('edit').hidden=true;$('search').value='';
+  closeRecover();enter();say('Records recovered.');
+ }catch{say('Could not recover. Check the passphrase and the file. Nothing was changed.')}
+};
+
+function img(src,onclick){const i=new Image();i.src=src;i.alt='Firearm picture';i.onclick=onclick;return i}
+function el(tag,text,cls){const n=document.createElement(tag);n.textContent=text;if(cls)n.className=cls;return n}
+const FIELDS=[['serial','Serial number'],['make','Make'],['model','Model'],['caliber','Caliber'],['date','Purchase date'],['price','Price paid'],['accessories','Accessories'],['notes','Notes']];
+function render(){
+ const q=$('search').value.toLowerCase();
+ const hits=records.filter(r=>[r.serial,r.make,r.model,r.caliber].join(' ').toLowerCase().includes(q));
+ $('list').replaceChildren(...hits.map(r=>{
+  const a=document.createElement('article');
+  const dl=document.createElement('dl');
+  FIELDS.forEach(([k,label])=>dl.append(el('dt',label),el('dd',r[k]||'—',k==='serial'?'serial':'')));
+  a.append(dl);
+  r.photos.forEach(p=>a.append(img(p,e=>e.target.classList.toggle('big'))));
+  const ed=el('button','Edit'), del=el('button','Delete');
+  ed.onclick=()=>openForm(r);
+  del.onclick=async()=>{
+   if(del.textContent==='Delete'){del.textContent='Click again to delete';return}
+   try{await save(records.filter(x=>x!==r));render()}catch{say('Delete failed.')}
+  };
+  a.append(document.createElement('br'),ed,del);return a;
+ }));
+ if(!hits.length)$('list').append(el('p',records.length?'No matches.':'No records yet. Choose “Add firearm” to start.'));
+}
+function thumbs(){$('thumbs').replaceChildren(...photos.map((p,n)=>img(p,()=>{photos.splice(n,1);thumbs()})))}
+function openForm(r){
+ editing=r;photos=r?[...r.photos]:[];const f=$('edit');f.reset();
+ if(r)FIELDS.forEach(([k])=>f.elements[k].value=r[k]||'');
+ f.hidden=false;thumbs();f.scrollIntoView();
+}
+$('pics').onchange=async e=>{
+ const files=[...e.target.files];e.target.value='';
+ for(const f of files){try{
+  const b=await createImageBitmap(f), k=Math.min(1,1600/Math.max(b.width,b.height));
+  const c=document.createElement('canvas');c.width=b.width*k;c.height=b.height*k;
+  c.getContext('2d').drawImage(b,0,0,c.width,c.height);
+  if(key){photos.push(c.toDataURL('image/jpeg',.85));thumbs()}
+ }catch{say(`Couldn’t read ${f.name}. Try a JPEG or PNG.`)}}
+};
+$('edit').onsubmit=async e=>{
+ e.preventDefault();
+ const r={...Object.fromEntries(new FormData(e.target)),photos};
+ const next=editing?records.map(x=>x===editing?r:x):[...records,r];
+ try{await save(next);$('edit').hidden=true;say('Saved.');render()}catch{say('Not saved. Browser storage may be full.')}
+};
+$('add').onclick=()=>openForm(null);
+$('cancel').onclick=()=>$('edit').hidden=true;
+$('lock').onclick=lock;
+$('search').oninput=render;
+const dl_=window.claude?window.claude.use('downloads'):Promise.resolve(null);
+$('backup').onclick=async()=>{
+ const filename=`firearm-records-${new Date().toISOString().slice(0,10)}.json`;
+ const data=new Blob([JSON.stringify(stored)],{type:'application/json'});
+ try{
+  const d=await dl_;
+  if(d)await d.save({filename,data});
+  else if(window.claude)return say('Saving files isn’t available in this view.');
+  else{const a=document.createElement('a');a.href=URL.createObjectURL(data);a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
+ }catch{say('Backup was not saved.')}
+};
+
+db('readonly',s=>s.get('vault')).then(v=>{stored=v||null;gate()})
+ .catch(()=>{$('unlock').hidden=true;$('recover').disabled=true;say('This browser is blocking storage. Open the file in a regular (not private) window of Chrome, Edge or Firefox.')});
+</script>
+</body></html>
